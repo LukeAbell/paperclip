@@ -82,9 +82,11 @@ import { toolActionDeliveryService } from "../services/tool-action-delivery.ts";
 import { escalateExhaustedIssueReviewPathRecovery } from "../services/recovery/review-path-recovery-escalation.ts";
 import { runningProcesses } from "../adapters/index.ts";
 import {
+  buildIssueBlockersResolvedReraiseWakeKey,
   buildIssueBlockersResolvedWakeStateKey,
   buildIssueBlockersResolvedWakeStateKeyWithoutCycle,
 } from "../services/issue-dependency-wakeups.ts";
+import { recoveryService } from "../services/recovery/service.ts";
 
 const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_ATTENTION_TEST_DATABASE_URL");
 const embeddedPostgresSupport = externalUrl
@@ -1715,6 +1717,286 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
     expect(skippedWake).toMatchObject({
       status: "skipped",
       reason: "heartbeat.wakeOnDemand.disabled",
+    });
+  });
+
+  describe("re-raise after a completed dependency-ready wake", () => {
+    const settledAt = () => new Date(Date.now() - 20 * 60_000);
+
+    async function seedCompletedReadyWake(opts: { status?: string; finishedAt?: Date } = {}) {
+      const fixture = await seedResolvedDependencyBackstopFixture({ workspaceState: "none" });
+      const blockedTransitionAt = new Date(Date.now() - 60 * 60_000);
+      const blockerCompletedAt = new Date(blockedTransitionAt.getTime() - 60_000);
+      await db.update(issues).set({ blockedTransitionAt }).where(eq(issues.id, fixture.blockedIssueId));
+      await db.update(issues).set({ completedAt: blockerCompletedAt }).where(eq(issues.id, fixture.blockerIssueId));
+      const status = opts.status ?? "completed";
+      const finishedAt = opts.finishedAt ?? settledAt();
+      const readyWakeKey = buildIssueBlockersResolvedWakeStateKey({
+        dependentIssueId: fixture.blockedIssueId,
+        blockerIssueIds: [fixture.blockerIssueId],
+        blockedTransitionAt,
+      });
+      await db.insert(agentWakeupRequests).values({
+        companyId: fixture.companyId,
+        agentId: fixture.agentId,
+        source: "automation",
+        triggerDetail: "system",
+        reason: "issue_blockers_resolved",
+        payload: { issueId: fixture.blockedIssueId },
+        status,
+        requestedAt: new Date(finishedAt.getTime() - 60_000),
+        finishedAt: ["queued", "claimed"].includes(status) ? null : finishedAt,
+        idempotencyKey: readyWakeKey,
+      });
+      const reraiseKey = buildIssueBlockersResolvedReraiseWakeKey({
+        dependentIssueId: fixture.blockedIssueId,
+        blockerIssueIds: [fixture.blockerIssueId],
+        latestBlockerCompletedAt: blockerCompletedAt,
+      });
+      return { ...fixture, blockedTransitionAt, blockerCompletedAt, readyWakeKey, reraiseKey };
+    }
+
+    function backstop(companyId: string) {
+      const enqueueWakeup = vi.fn(async (agentId: string, input: {
+        reason?: string | null;
+        payload?: Record<string, unknown> | null;
+        idempotencyKey?: string | null;
+      }) => {
+        const [wake] = await db.insert(agentWakeupRequests).values({
+          companyId,
+          agentId,
+          source: "automation",
+          triggerDetail: "system",
+          reason: input.reason ?? null,
+          payload: input.payload ?? {},
+          status: "queued",
+          idempotencyKey: input.idempotencyKey ?? null,
+        }).returning();
+        return wake;
+      });
+      const run = (opts: Parameters<ReturnType<typeof recoveryService>["reconcileResolvedDependencyWakeBackstop"]>[0] = {}) =>
+        recoveryService(db, { enqueueWakeup: enqueueWakeup as never })
+          .reconcileResolvedDependencyWakeBackstop({ companyId, ...opts });
+      return { enqueueWakeup, run };
+    }
+
+    const settleWake = (idempotencyKey: string, finishedAt = settledAt()) =>
+      db.update(agentWakeupRequests)
+        .set({ status: "completed", finishedAt })
+        .where(eq(agentWakeupRequests.idempotencyKey, idempotencyKey));
+
+    const reraiseWakes = (companyId: string) =>
+      db.select().from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, companyId),
+        eq(agentWakeupRequests.reason, "issue_blockers_resolved_reraise"),
+      ));
+
+    const stalledNotices = (companyId: string, issueId: string) =>
+      db.select().from(issueRecoveryActions).where(and(
+        eq(issueRecoveryActions.companyId, companyId),
+        eq(issueRecoveryActions.sourceIssueId, issueId),
+        eq(issueRecoveryActions.kind, "issue_graph_liveness"),
+      ));
+
+    it("re-raises once when a completed wake left the dependent blocked with every blocker done", async () => {
+      const f = await seedCompletedReadyWake();
+      const { enqueueWakeup, run } = backstop(f.companyId);
+
+      const result = await run();
+
+      expect(result).toMatchObject({ healed: 1, reraised: 1, existingWakeSkipped: 0 });
+      expect(enqueueWakeup).toHaveBeenCalledTimes(1);
+      expect(enqueueWakeup).toHaveBeenCalledWith(f.agentId, expect.objectContaining({
+        reason: "issue_blockers_resolved_reraise",
+        idempotencyKey: f.reraiseKey,
+        payload: expect.objectContaining({ issueId: f.blockedIssueId }),
+      }));
+    });
+
+    it("does not re-raise again on a second backstop pass", async () => {
+      const f = await seedCompletedReadyWake();
+      const { enqueueWakeup, run } = backstop(f.companyId);
+      await run();
+
+      const inFlight = await run();
+      await settleWake(f.reraiseKey, new Date());
+      const withinGrace = await run();
+
+      expect(inFlight).toMatchObject({ healed: 0, reraised: 0, existingWakeSkipped: 1 });
+      expect(withinGrace).toMatchObject({ healed: 0, reraised: 0, reraiseStalledNotices: 0, existingWakeSkipped: 1 });
+      expect(enqueueWakeup).toHaveBeenCalledTimes(1);
+      expect(await reraiseWakes(f.companyId)).toHaveLength(1);
+    });
+
+    it("does not re-raise again after the agent re-blocks with the same done blockers", async () => {
+      const f = await seedCompletedReadyWake();
+      const { enqueueWakeup, run } = backstop(f.companyId);
+      await run();
+      await settleWake(f.reraiseKey);
+      const reblockedAt = new Date(Date.now() - 15 * 60_000);
+      await db.update(issues).set({ blockedTransitionAt: reblockedAt }).where(eq(issues.id, f.blockedIssueId));
+      await db.insert(activityLog).values({
+        companyId: f.companyId, actorType: "agent", actorId: f.agentId, agentId: f.agentId, action: "issue.updated",
+        entityType: "issue", entityId: f.blockedIssueId, details: { status: "blocked" }, createdAt: reblockedAt,
+      });
+
+      const result = await run();
+
+      expect(result).toMatchObject({ healed: 0, reraised: 0, reraiseStalledNotices: 0, selfBlockedSkipped: 1 });
+      expect(enqueueWakeup).toHaveBeenCalledTimes(1);
+      expect(await stalledNotices(f.companyId, f.blockedIssueId)).toHaveLength(0);
+    });
+
+    it("keeps the re-raise bound when another actor re-blocks with the same done blockers", async () => {
+      const f = await seedCompletedReadyWake();
+      const { enqueueWakeup, run } = backstop(f.companyId);
+      await run();
+      await settleWake(f.reraiseKey);
+      const reblockedAt = new Date(Date.now() - 15 * 60_000);
+      await db.update(issues).set({ blockedTransitionAt: reblockedAt }).where(eq(issues.id, f.blockedIssueId));
+      const newCycleKey = buildIssueBlockersResolvedWakeStateKey({
+        dependentIssueId: f.blockedIssueId,
+        blockerIssueIds: [f.blockerIssueId],
+        blockedTransitionAt: reblockedAt,
+      });
+
+      const newCycle = await run();
+      await settleWake(newCycleKey);
+      const afterNewCycle = await run();
+
+      expect(newCycle).toMatchObject({ healed: 1, reraised: 0 });
+      expect(enqueueWakeup).toHaveBeenLastCalledWith(f.agentId, expect.objectContaining({
+        reason: "issue_blockers_resolved",
+        idempotencyKey: newCycleKey,
+      }));
+      expect(afterNewCycle).toMatchObject({ healed: 0, reraised: 0, reraiseStalledNotices: 1 });
+      expect(enqueueWakeup).toHaveBeenCalledTimes(2);
+      expect(await reraiseWakes(f.companyId)).toHaveLength(1);
+    });
+
+    it("does not re-raise for an assignee that blocked the issue itself", async () => {
+      const f = await seedCompletedReadyWake();
+      await db.insert(activityLog).values({
+        companyId: f.companyId, actorType: "agent", actorId: f.agentId, agentId: f.agentId, action: "issue.updated",
+        entityType: "issue", entityId: f.blockedIssueId, details: { status: "blocked" }, createdAt: f.blockedTransitionAt,
+      });
+      const { enqueueWakeup, run } = backstop(f.companyId);
+
+      const result = await run();
+
+      expect(result).toMatchObject({ healed: 0, reraised: 0, selfBlockedSkipped: 1 });
+      expect(enqueueWakeup).not.toHaveBeenCalled();
+    });
+
+    it.each(["queued", "claimed", "deferred_issue_execution"])("keeps skipping a %s ready-state wake", async (status) => {
+      const f = await seedCompletedReadyWake({ status });
+      const { enqueueWakeup, run } = backstop(f.companyId);
+
+      const result = await run();
+
+      expect(result).toMatchObject({ healed: 0, reraised: 0, existingWakeSkipped: 1 });
+      expect(enqueueWakeup).not.toHaveBeenCalled();
+    });
+
+    it("keeps waking for the ready state when its earlier wake failed", async () => {
+      const f = await seedCompletedReadyWake({ status: "failed" });
+      const { enqueueWakeup, run } = backstop(f.companyId);
+
+      const result = await run();
+
+      expect(result).toMatchObject({ healed: 1, reraised: 0 });
+      expect(enqueueWakeup).toHaveBeenCalledWith(f.agentId, expect.objectContaining({
+        reason: "issue_blockers_resolved",
+        idempotencyKey: f.readyWakeKey,
+      }));
+    });
+
+    it("waits out the grace period after the ready-state wake finished", async () => {
+      const f = await seedCompletedReadyWake({ finishedAt: new Date(Date.now() - 2 * 60_000) });
+      const { enqueueWakeup, run } = backstop(f.companyId);
+
+      const result = await run();
+
+      expect(result).toMatchObject({ healed: 0, reraised: 0, existingWakeSkipped: 1 });
+      expect(enqueueWakeup).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["finalize", { source: "workspace.finalize" as const }],
+      ["run-scoped", { runId: randomUUID() }],
+    ])("does not re-raise from a %s pass", async (_label, opts) => {
+      const f = await seedCompletedReadyWake();
+      const { enqueueWakeup, run } = backstop(f.companyId);
+
+      const result = await run(opts);
+
+      expect(result).toMatchObject({ healed: 0, reraised: 0, existingWakeSkipped: 1 });
+      expect(enqueueWakeup).not.toHaveBeenCalled();
+    });
+
+    it("raises one board notice and no wake after the re-raise also completes still blocked", async () => {
+      const f = await seedCompletedReadyWake();
+      const { enqueueWakeup, run } = backstop(f.companyId);
+      await run();
+      await settleWake(f.reraiseKey);
+
+      const stalled = await run();
+      const repeat = await run();
+
+      expect(stalled).toMatchObject({ healed: 0, reraised: 0, reraiseStalledNotices: 1 });
+      expect(repeat).toMatchObject({ healed: 0, reraised: 0, reraiseStalledNotices: 0, existingWakeSkipped: 1 });
+      expect(enqueueWakeup).toHaveBeenCalledTimes(1);
+      const notices = await stalledNotices(f.companyId, f.blockedIssueId);
+      expect(notices).toHaveLength(1);
+      expect(notices[0]).toMatchObject({
+        status: "active",
+        ownerType: "board",
+        cause: "dependency_ready_wake_unanswered",
+        fingerprint: f.reraiseKey,
+        wakePolicy: expect.objectContaining({ type: "board_escalation" }),
+      });
+    });
+
+    it("raises no second notice after the board resolves the first one", async () => {
+      const f = await seedCompletedReadyWake();
+      const { enqueueWakeup, run } = backstop(f.companyId);
+      await run();
+      await settleWake(f.reraiseKey);
+      await run();
+      await db.update(issueRecoveryActions)
+        .set({ status: "resolved", outcome: "blocked", resolvedAt: new Date() })
+        .where(eq(issueRecoveryActions.sourceIssueId, f.blockedIssueId));
+
+      const result = await run();
+
+      expect(result).toMatchObject({ healed: 0, reraised: 0, reraiseStalledNotices: 0, existingWakeSkipped: 1 });
+      expect(enqueueWakeup).toHaveBeenCalledTimes(1);
+      expect(await stalledNotices(f.companyId, f.blockedIssueId)).toHaveLength(1);
+    });
+
+    it("re-raises once more when a blocker is reopened and done again", async () => {
+      const f = await seedCompletedReadyWake();
+      const { enqueueWakeup, run } = backstop(f.companyId);
+      await run();
+      await settleWake(f.reraiseKey);
+      await run();
+      const completedAgainAt = new Date(Date.now() - 30 * 60_000);
+      await db.update(issues).set({ completedAt: completedAgainAt }).where(eq(issues.id, f.blockerIssueId));
+      await db.update(issueRecoveryActions)
+        .set({ status: "resolved", outcome: "blocked", resolvedAt: new Date() })
+        .where(eq(issueRecoveryActions.sourceIssueId, f.blockedIssueId));
+
+      const result = await run();
+
+      expect(result).toMatchObject({ healed: 1, reraised: 1 });
+      expect(enqueueWakeup).toHaveBeenLastCalledWith(f.agentId, expect.objectContaining({
+        reason: "issue_blockers_resolved_reraise",
+        idempotencyKey: buildIssueBlockersResolvedReraiseWakeKey({
+          dependentIssueId: f.blockedIssueId,
+          blockerIssueIds: [f.blockerIssueId],
+          latestBlockerCompletedAt: completedAgainAt,
+        }),
+      }));
     });
   });
 
