@@ -161,9 +161,13 @@ import {
   parseIssueExecutionState,
 } from "../issue-execution-policy.js";
 import {
+  ISSUE_BLOCKERS_RESOLVED_RERAISE_GRACE_MS,
+  ISSUE_BLOCKERS_RESOLVED_RERAISE_WAKE_REASON,
   ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
+  buildIssueBlockersResolvedReraiseWakeKey,
   buildIssueBlockersResolvedWakeStateKey,
   findExistingIssueBlockersResolvedWakeForReadyState,
+  findIssueBlockersResolvedReraiseWake,
 } from "../issue-dependency-wakeups.js";
 import { evaluateAgentInvokabilityFromDb, type AgentOrgRow } from "../agent-invokability.js";
 import { createRecoveryPassReads, type RecoveryPassReads } from "./pass-reads.js";
@@ -261,6 +265,7 @@ const EXTERNAL_CHAT_WAIT_RECOVERY_SOURCE = "issue.external_chat_wait_recovery";
 const DISPOSITION_REPAIR_IDEMPOTENCY_INDEX =
   "agent_wakeup_requests_disposition_repair_idempotency_uq";
 const RESOLVED_DEPENDENCY_WAKE_BACKSTOP_CANDIDATE_LIMIT = 500;
+const DEPENDENCY_READY_WAKE_UNANSWERED_CAUSE = "dependency_ready_wake_unanswered";
 
 // GGU-809: when a stranded `in_progress` issue would otherwise hit the
 // `isRepeatedProductiveContinuationRecovery` escalation path, exempt the
@@ -1389,6 +1394,85 @@ export function recoveryService(
         eq(workspaceOperations.status, "succeeded"), gt(workspaceOperations.finishedAt, blockedTransitionAt)))
       .limit(1);
     return newlyFinalizedBlocker.length === 0;
+  }
+
+  async function latestBlockerCompletedAt(companyId: string, blockerIssueIds: string[]) {
+    const [row] = await db
+      .select({ completedAt: issues.completedAt })
+      .from(issues)
+      .where(and(eq(issues.companyId, companyId), inArray(issues.id, blockerIssueIds), isNotNull(issues.completedAt)))
+      .orderBy(desc(issues.completedAt))
+      .limit(1);
+    return row?.completedAt ?? null;
+  }
+
+  async function hasReraiseStalledNotice(companyId: string, issueId: string, reraiseKey: string) {
+    const [row] = await db
+      .select({ id: issueRecoveryActions.id })
+      .from(issueRecoveryActions)
+      .where(
+        and(
+          eq(issueRecoveryActions.companyId, companyId),
+          eq(issueRecoveryActions.sourceIssueId, issueId),
+          eq(issueRecoveryActions.kind, "issue_graph_liveness"),
+          eq(issueRecoveryActions.fingerprint, reraiseKey),
+        ),
+      )
+      .limit(1);
+    return Boolean(row);
+  }
+
+  async function raiseReraiseStalledNotice(input: {
+    companyId: string;
+    issueId: string;
+    agentId: string;
+    reraiseKey: string;
+    blockerIssueIds: string[];
+    runId: string | null;
+  }) {
+    const action = await recoveryActionsSvc.upsertSourceScoped({
+      companyId: input.companyId,
+      sourceIssueId: input.issueId,
+      kind: "issue_graph_liveness",
+      ownerType: "board",
+      ownerAgentId: null,
+      ownerUserId: null,
+      previousOwnerAgentId: input.agentId,
+      returnOwnerAgentId: input.agentId,
+      cause: DEPENDENCY_READY_WAKE_UNANSWERED_CAUSE,
+      fingerprint: input.reraiseKey,
+      evidence: {
+        reraiseIdempotencyKey: input.reraiseKey,
+        blockerIssueIds: input.blockerIssueIds,
+      },
+      nextAction:
+        "Every blocker of this task is done, but the task stayed blocked after its agent was woken twice. Unblock the task, reassign it, or mark it done if it is.",
+      wakePolicy: {
+        type: "board_escalation",
+        reason: DEPENDENCY_READY_WAKE_UNANSWERED_CAUSE,
+        preservesSourceAssignee: true,
+      },
+      monitorPolicy: null,
+      maxAttempts: null,
+      createOnly: true,
+    });
+    if (action.fingerprint !== input.reraiseKey) return false;
+    await logActivity(db, {
+      companyId: input.companyId,
+      actorType: "system",
+      actorId: "issue_graph_liveness_backstop",
+      agentId: input.agentId,
+      runId: input.runId,
+      action: "issue.blockers_resolved_reraise_stalled",
+      entityType: "issue",
+      entityId: input.issueId,
+      details: {
+        recoveryActionId: action.id,
+        idempotencyKey: input.reraiseKey,
+        blockerIssueIds: input.blockerIssueIds,
+      },
+    });
+    return true;
   }
 
   async function hasPendingWakeInteraction(companyId: string, issueId: string) {
@@ -6266,11 +6350,17 @@ export function recoveryService(
       candidateLimitSkipped: 0,
       deferredOrFailed: 0,
       enqueueFailed: 0,
+      reraised: 0,
+      reraiseStalledNotices: 0,
       issueIds: [] as string[],
       repeatedFailureIssueIds: [] as string[],
     };
 
     const source = opts?.source ?? "issue_graph_liveness.backstop";
+    const periodicPass = source === "issue_graph_liveness.backstop" && !opts?.runId && !opts?.blockerIssueId;
+    const reraiseSettledBefore = new Date(Date.now() - ISSUE_BLOCKERS_RESOLVED_RERAISE_GRACE_MS);
+    const wakeSettled = (wake: { requestedAt: Date; finishedAt: Date | null }) =>
+      (wake.finishedAt ?? wake.requestedAt).getTime() <= reraiseSettledBefore.getTime();
     const requestedByActorId =
       source === "workspace.finalize"
         ? "heartbeat_finalize"
@@ -6411,11 +6501,13 @@ export function recoveryService(
         // wake for an earlier partial resolution has a different key, so it does
         // not suppress this wake. The shared helper still suppresses a duplicate
         // wake for the SAME ready state, which bounds reconciliation.
-        const idempotencyKey = buildIssueBlockersResolvedWakeStateKey({
+        let wakeReason = ISSUE_BLOCKERS_RESOLVED_WAKE_REASON;
+        let idempotencyKey = buildIssueBlockersResolvedWakeStateKey({
           dependentIssueId: candidate.id,
           blockerIssueIds: readiness.blockerIssueIds,
           blockedTransitionAt: candidate.blockedTransitionAt,
         });
+        let stalledReraiseKey: string | null = null;
         const existingWake =
           await findExistingIssueBlockersResolvedWakeForReadyState(db, {
             companyId,
@@ -6424,8 +6516,29 @@ export function recoveryService(
             blockedTransitionAt: candidate.blockedTransitionAt,
           });
         if (existingWake) {
-          result.existingWakeSkipped += 1;
-          continue;
+          const reraiseKey =
+            periodicPass && readiness.allBlockersDone && existingWake.idempotencyKey === idempotencyKey &&
+            existingWake.status === "completed" && wakeSettled(existingWake)
+              ? buildIssueBlockersResolvedReraiseWakeKey({
+                dependentIssueId: candidate.id,
+                blockerIssueIds: readiness.blockerIssueIds,
+                latestBlockerCompletedAt: await latestBlockerCompletedAt(companyId, readiness.blockerIssueIds),
+              })
+              : null;
+          const reraiseWake = reraiseKey
+            ? await findIssueBlockersResolvedReraiseWake(db, { companyId, idempotencyKey: reraiseKey })
+            : null;
+          if (
+            !reraiseKey ||
+            (reraiseWake && (reraiseWake.status !== "completed" || !wakeSettled(reraiseWake))) ||
+            (reraiseWake && (await hasReraiseStalledNotice(companyId, candidate.id, reraiseKey)))
+          ) {
+            result.existingWakeSkipped += 1;
+            continue;
+          }
+          wakeReason = ISSUE_BLOCKERS_RESOLVED_RERAISE_WAKE_REASON;
+          idempotencyKey = reraiseKey;
+          if (reraiseWake) stalledReraiseKey = reraiseKey;
         }
         // The assignee agent opened this blocked cycle itself, knowing its recorded
         // blockers were resolved: it is waiting on something outside the blocker
@@ -6479,11 +6592,37 @@ export function recoveryService(
           continue;
         }
 
+        if (stalledReraiseKey) {
+          try {
+            if (await raiseReraiseStalledNotice({
+              companyId,
+              issueId: candidate.id,
+              agentId,
+              reraiseKey: stalledReraiseKey,
+              blockerIssueIds: readiness.blockerIssueIds,
+              runId: opts?.runId ?? null,
+            })) {
+              result.reraiseStalledNotices += 1;
+              result.issueIds.push(candidate.id);
+            } else {
+              result.existingWakeSkipped += 1;
+            }
+          } catch (err) {
+            result.deferredOrFailed += 1;
+            result.enqueueFailed += 1;
+            logger.warn(
+              { err, issueId: candidate.id, agentId, idempotencyKey, source },
+              "failed to record stalled dependency re-raise from issue graph liveness backstop",
+            );
+          }
+          continue;
+        }
+
         try {
           const wake = await deps.enqueueWakeup(agentId, {
             source: "automation",
             triggerDetail: "system",
-            reason: ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
+            reason: wakeReason,
             payload: {
               issueId: candidate.id,
               resolvedBlockerIssueId,
@@ -6496,7 +6635,7 @@ export function recoveryService(
             contextSnapshot: {
               issueId: candidate.id,
               taskId: candidate.id,
-              wakeReason: ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
+              wakeReason,
               source,
               resolvedBlockerIssueId,
               blockerIssueIds: readiness.blockerIssueIds,
@@ -6511,6 +6650,7 @@ export function recoveryService(
           }
 
           result.healed += 1;
+          if (wakeReason === ISSUE_BLOCKERS_RESOLVED_RERAISE_WAKE_REASON) result.reraised += 1;
           result.issueIds.push(candidate.id);
 
           await logActivity(db, {
@@ -6524,6 +6664,7 @@ export function recoveryService(
             entityId: candidate.id,
             details: {
               source,
+              wakeReason,
               wakeupRunId: wake.id,
               idempotencyKey,
               resolvedBlockerIssueId,

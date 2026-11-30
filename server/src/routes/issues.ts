@@ -1459,6 +1459,7 @@ const ISSUE_WAKE_DIAGNOSTIC_KNOWN_REASONS = new Set([
   "chat_task_completed",
   "issue_assigned",
   "issue_blockers_resolved",
+  "issue_blockers_resolved_reraise",
   "issue_blocker_stalled",
   "issue_commented",
   "issue_comment_mentioned",

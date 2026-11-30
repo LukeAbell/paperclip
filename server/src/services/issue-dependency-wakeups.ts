@@ -6,9 +6,17 @@ import { logger } from "../middleware/logger.js";
 
 export const ISSUE_BLOCKERS_RESOLVED_WAKE_REASON = "issue_blockers_resolved";
 
+export const ISSUE_BLOCKERS_RESOLVED_RERAISE_WAKE_REASON = "issue_blockers_resolved_reraise";
+
+export const ISSUE_BLOCKERS_RESOLVED_RERAISE_GRACE_MS = 10 * 60_000;
+
 export const ISSUE_CHILDREN_COMPLETED_WAKE_REASON = "issue_children_completed";
 
-const DEPENDENCY_RESOLVED_WAKE_REASONS = [ISSUE_BLOCKERS_RESOLVED_WAKE_REASON, ISSUE_CHILDREN_COMPLETED_WAKE_REASON];
+const DEPENDENCY_RESOLVED_WAKE_REASONS = [
+  ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
+  ISSUE_BLOCKERS_RESOLVED_RERAISE_WAKE_REASON,
+  ISSUE_CHILDREN_COMPLETED_WAKE_REASON,
+];
 
 export const dependencyResolvedWakePayloadSql =
   sql`${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,wakeReason}' in (${sql.join(
@@ -175,6 +183,40 @@ export function buildIssueBlockersResolvedWakeStateKey(input: IssueBlockersResol
   );
 }
 
+export function buildIssueBlockersResolvedReraiseWakeKey(input: {
+  dependentIssueId: string;
+  blockerIssueIds: string[];
+  latestBlockerCompletedAt: Date | null;
+}) {
+  return [
+    buildIssueBlockersResolvedWakeStateKeyWithoutCycle(input),
+    "reraise",
+    input.latestBlockerCompletedAt ? input.latestBlockerCompletedAt.toISOString() : "none",
+  ].join(":");
+}
+
+export async function findIssueBlockersResolvedReraiseWake(
+  db: Db,
+  input: { companyId: string; idempotencyKey: string },
+) {
+  const rows = await db
+    .select({
+      id: agentWakeupRequests.id,
+      status: agentWakeupRequests.status,
+      requestedAt: agentWakeupRequests.requestedAt,
+      finishedAt: agentWakeupRequests.finishedAt,
+    })
+    .from(agentWakeupRequests)
+    .where(
+      and(
+        eq(agentWakeupRequests.companyId, input.companyId),
+        eq(agentWakeupRequests.idempotencyKey, input.idempotencyKey),
+        inArray(agentWakeupRequests.status, [...IDEMPOTENT_DEPENDENCY_WAKE_STATUSES]),
+      ),
+    );
+  return rows.find((row) => IN_FLIGHT_DEPENDENCY_WAKE_STATUS_SET.has(row.status)) ?? rows[0] ?? null;
+}
+
 function parseWakeCycleDate(blockedTransitionAt: IssueBlockersResolvedWakeCycleInput): Date | null {
   if (blockedTransitionAt == null || blockedTransitionAt === "") return null;
   const parsed = blockedTransitionAt instanceof Date
@@ -265,6 +307,7 @@ export async function findExistingIssueBlockersResolvedWakeForReadyState(
       status: agentWakeupRequests.status,
       idempotencyKey: agentWakeupRequests.idempotencyKey,
       requestedAt: agentWakeupRequests.requestedAt,
+      finishedAt: agentWakeupRequests.finishedAt,
     })
     .from(agentWakeupRequests)
     .where(
@@ -274,7 +317,7 @@ export async function findExistingIssueBlockersResolvedWakeForReadyState(
       ),
     );
 
-  const covering = rows.find((row) =>
+  const covering = rows.filter((row) =>
     wakeCoversIssueBlockersResolvedReadyState(row, {
       cycleKey,
       oldStateKey,
@@ -282,7 +325,7 @@ export async function findExistingIssueBlockersResolvedWakeForReadyState(
       blockedTransitionAt,
     }),
   );
-  return covering ?? null;
+  return covering.find((row) => IN_FLIGHT_DEPENDENCY_WAKE_STATUS_SET.has(row.status)) ?? covering[0] ?? null;
 }
 
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
