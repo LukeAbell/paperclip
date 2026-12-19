@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { buildRunnerBuildPlan } from "./run-build.mjs";
-import { RELEASE_ARTIFACTS_VARIABLE } from "./build-runner-binary.mjs";
+import { RELEASE_ARTIFACTS_VARIABLE, RESTORED_CRATE_VARIABLE } from "./build-runner-binary.mjs";
 
 test("buildRunnerBuildPlan brackets with record-build-inputs and preserves every build check", () => {
   const phases = buildRunnerBuildPlan({ env: {} });
@@ -71,4 +71,15 @@ test("buildRunnerBuildPlan skips redundant cargo build when prebuilt release dae
   assert.ok(!compilePhase.chains.some((chain) => chain.name === "cargo-release-runnerd"));
   const stagePhase = phases.find((phase) => phase.name === "stage-dist-assets");
   assert.ok(stagePhase.steps.some((step) => step.label === "build:runner-binary"));
+});
+
+test("buildRunnerBuildPlan skips the cargo build only for a marked restore whose binary is on disk", () => {
+  const hasCargoChain = (env, exists) =>
+    buildRunnerBuildPlan({ env, exists })
+      .find((phase) => phase.name === "compile-dist-binary-and-pre-checks")
+      .chains.some((chain) => chain.name === "cargo-release-runnerd");
+  assert.equal(hasCargoChain({ [RESTORED_CRATE_VARIABLE]: "1" }, () => true), false);
+  assert.equal(hasCargoChain({ [RESTORED_CRATE_VARIABLE]: "1" }, () => false), true);
+  assert.equal(hasCargoChain({ [RESTORED_CRATE_VARIABLE]: "0" }, () => true), true);
+  assert.equal(hasCargoChain({}, () => true), true);
 });

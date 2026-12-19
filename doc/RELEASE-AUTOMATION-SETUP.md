@@ -462,6 +462,8 @@ platform, the pinned compiler (`rustc --version --verbose`: release, commit and
 host) and a hash of the checkout root, because cargo's dep-info records the
 protocol files the crate includes by relative path as absolute paths. The
 `hashFiles` part covers every input the build reads: the toolchain pin, the
+two files that hold its cargo command (the Runner package's `package.json`
+for `build:binary` and `scripts/run-build.mjs` for the package build), the
 manifests and lockfile, the crate sources, the protocol schemas and fixtures,
 and the three fixture trees the test modules include (two under the Runner
 package and `tests/runner-e2e/fixtures` at the repository root). Any change
@@ -490,6 +492,22 @@ instead, the job log names the missing file, and cargo compiles as on a
 miss. `pnpm build`
 then prints `Finished release profile` in well under a second for that crate.
 On a miss nothing changes: cargo compiles the crate as before.
+
+The Build job goes one step further, because the release `paperclip-runnerd`
+is the only thing it needs cargo for. It restores and marks the crate before
+the dependency entry, and on a mark (`marked=true` in the mark step's output)
+it skips the dependency restore. That entry is ~1.1 GB compressed and took
+61s to unpack in run 40326666492, after which cargo did nothing. `pnpm build`
+then runs with `PAPERCLIP_RUNNER_RELEASE_CRATE_RESTORED=1`, and the Runner's
+`build:runner-binary` step (`scripts/build-runner-binary.mjs`) stages the
+restored binary instead of running cargo, which would otherwise recompile
+every dependency. The package build drops its cargo chain in the same case.
+Because cargo no longer checks the build options there, the key also hashes
+the files that hold the cargo command, so a changed command misses. A miss, a
+discarded restore, or a missing binary leaves cargo and the dependency
+restore exactly as before. The writer never sets the variable, so the entry
+is always built by cargo. The other readers keep the dependency restore and
+run cargo as before.
 
 The trust boundary is unchanged: only master writes, a pull request can only
 restore master's entry, and it restores only artifacts built from inputs

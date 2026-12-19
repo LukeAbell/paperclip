@@ -1,6 +1,6 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { RELEASE_ARTIFACTS_VARIABLE } from "./build-runner-binary.mjs";
+import { RELEASE_ARTIFACTS_VARIABLE, restoredReleaseBinary } from "./build-runner-binary.mjs";
 import { executePhases } from "./run-check-static.mjs";
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -21,9 +21,9 @@ function cmd(label, command, args, cwd = packageRoot) {
   return { label, command, args, cwd, shell: command === "pnpm" && process.platform === "win32" };
 }
 
-export function buildRunnerBuildPlan({ env = process.env } = {}) {
+export function buildRunnerBuildPlan({ env = process.env, exists } = {}) {
   const pnpm = resolvePnpmInvocation(env);
-  const prebuiltReleaseBinary = Boolean(env[RELEASE_ARTIFACTS_VARIABLE]?.trim());
+  const prebuiltReleaseBinary = Boolean(env[RELEASE_ARTIFACTS_VARIABLE]?.trim()) || restoredReleaseBinary(packageRoot, { env, exists }) !== null;
 
   const preDistChecks = [
     cmd("check:protocol-manifest", node, ["scripts/generate-protocol-manifest.mjs", "--check"]),

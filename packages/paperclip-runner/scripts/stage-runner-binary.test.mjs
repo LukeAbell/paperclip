@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { stageBuiltRunnerBinary, stageRunnerBinary } from "./stage-runner-binary.mjs";
-import { main as buildRunnerBinary, RELEASE_ARTIFACTS_VARIABLE, stageReleaseHostBinary } from "./build-runner-binary.mjs";
+import { main as buildRunnerBinary, RELEASE_ARTIFACTS_VARIABLE, RESTORED_CRATE_VARIABLE, restoredReleaseBinary, stageReleaseHostBinary } from "./build-runner-binary.mjs";
 import { RELEASE_RUNNER_TARGETS, releaseRunnerTargets, releaseDaemonManifest, verifyReleaseRunnerMetadata } from "./stage-release-runner-binaries.mjs";
 import { paperclipRunnerBinaryNeedsBuild, resolveNativeRunnerDevBinary } from "../../../scripts/dev-runner-native-binary.mjs";
 import { resolvePackagedRunnerBinary } from "../src/live/runner-binary.ts";
@@ -281,6 +281,56 @@ test("a release build stages the verified exact-source host daemon instead of co
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("a marked release crate restore stages the restored binary without running cargo", async () => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), "runner-restored-crate-")));
+  try {
+    const marker = path.join(root, "ran");
+    await writeFile(path.join(root, "build.cjs"), `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "yes");\n`);
+    await writeFile(path.join(root, "package.json"), JSON.stringify({ name: "fixture", private: true, scripts: { "build:binary": "node build.cjs" } }));
+    const executable = process.platform === "win32" ? "paperclip-runnerd.exe" : "paperclip-runnerd";
+    const restored = path.join(root, "runner", "target", "release", executable);
+    await mkdir(path.dirname(restored), { recursive: true });
+    await writeFile(restored, "restored release daemon");
+    const env = { ...process.env, [RESTORED_CRATE_VARIABLE]: "1" };
+    delete env[RELEASE_ARTIFACTS_VARIABLE];
+    const result = await buildRunnerBinary({ env, packageRoot: root, log: () => {} });
+    assert.deepEqual(result, { reused: true, restored: true });
+    await assert.rejects(stat(marker), { code: "ENOENT" });
+    assert.equal(await readFile(path.join(root, "dist", "bin", executable), "utf8"), "restored release daemon");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a restored-crate flag without the restored binary still compiles the Runner binary", async () => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), "runner-restored-missing-")));
+  try {
+    const marker = path.join(root, "ran");
+    await writeFile(path.join(root, "build.cjs"), `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "yes");\n`);
+    await writeFile(path.join(root, "package.json"), JSON.stringify({ name: "fixture", private: true, scripts: { "build:binary": "node build.cjs" } }));
+    const env = { ...process.env, [RESTORED_CRATE_VARIABLE]: "1" };
+    delete env[RELEASE_ARTIFACTS_VARIABLE];
+    const result = await buildRunnerBinary({ env, packageRoot: root, log: () => {} });
+    assert.deepEqual(result, { reused: false });
+    assert.equal(await readFile(marker, "utf8"), "yes");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("restoredReleaseBinary names the release daemon only when the flag is exactly 1 and the file exists", () => {
+  const seen = [];
+  const exists = (file) => (seen.push(file), true);
+  assert.equal(restoredReleaseBinary("/pkg", { env: { [RESTORED_CRATE_VARIABLE]: "1" }, exists, platform: "linux" }), path.join("/pkg", "runner", "target", "release", "paperclip-runnerd"));
+  assert.equal(restoredReleaseBinary("/pkg", { env: { [RESTORED_CRATE_VARIABLE]: "1" }, exists, platform: "win32" }), path.join("/pkg", "runner", "target", "release", "paperclip-runnerd.exe"));
+  assert.equal(seen.length, 2);
+  assert.equal(restoredReleaseBinary("/pkg", { env: { [RESTORED_CRATE_VARIABLE]: "true" }, exists }), null);
+  assert.equal(restoredReleaseBinary("/pkg", { env: { [RESTORED_CRATE_VARIABLE]: "0" }, exists }), null);
+  assert.equal(restoredReleaseBinary("/pkg", { env: {}, exists }), null);
+  assert.equal(seen.length, 2, "the binary is looked up only under the flag");
+  assert.equal(restoredReleaseBinary("/pkg", { env: { [RESTORED_CRATE_VARIABLE]: "1" }, exists: () => false }), null);
 });
 
 test("a build without release daemons still compiles the Runner binary", async () => {

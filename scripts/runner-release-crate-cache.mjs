@@ -21,10 +21,12 @@
 //   hashed-inputs print the hashFiles() patterns that make up the key
 //   scope         print the compiler/checkout part of the key
 //   mark-current  make a restored artifact set newer than the checkout, or
-//                 discard an incomplete one so cargo rebuilds instead
+//                 discard an incomplete one so cargo rebuilds instead; under
+//                 GitHub Actions it also writes `marked=true|false` to
+//                 $GITHUB_OUTPUT
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, rmSync, statSync, utimesSync, lstatSync } from "node:fs";
+import { appendFileSync, existsSync, readdirSync, rmSync, statSync, utimesSync, lstatSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -52,13 +54,17 @@ export const CACHED_PATHS = [
 ];
 
 // Every file the release build of the crate reads, as hashFiles() patterns:
-// the toolchain pin, the manifests and lockfile, the crate sources, and the
+// the toolchain pin, the two files that hold its cargo command (build:binary
+// in package.json and the package build in scripts/run-build.mjs), the
+// manifests and lockfile, the crate sources, and the
 // protocol schemas and fixtures the sources include with include_str!. The
 // three fixture trees are read only by test builds, but hashing them costs
 // nothing and keeps the include_str! guard test simple: every include in the
 // crate, whatever its form, must land under one of these patterns.
 export const HASHED_INPUTS = [
   `${RUNNER_PACKAGE}/rust-toolchain.toml`,
+  `${RUNNER_PACKAGE}/package.json`,
+  `${RUNNER_PACKAGE}/scripts/run-build.mjs`,
   `${RUNNER_PACKAGE}/acpx-profiles.json`,
   `${RUNNER_PACKAGE}/antigravity-distributions.json`,
   `${RUNNER_PACKAGE}/runner/Cargo.toml`,
@@ -218,6 +224,7 @@ function main(argv) {
     case "mark-current": {
       const result = markCurrent();
       process.stdout.write(`${JSON.stringify(result)}\n`);
+      if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `marked=${result.action === "marked"}\n`);
       return 0;
     }
     default:

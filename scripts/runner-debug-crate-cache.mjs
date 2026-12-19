@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { computeScope, HASHED_INPUTS, markCurrent, processTableRequired, readRustcVersion, RUNNER_PACKAGE } from "./runner-release-crate-cache.mjs";
 
 const directory = `${RUNNER_PACKAGE}/runner/target/debug`;
-export const DEBUG_INPUTS = [...HASHED_INPUTS, `${RUNNER_PACKAGE}/package.json`, ".cargo/**", `${RUNNER_PACKAGE}/.cargo/**`,
+export const DEBUG_INPUTS = [...HASHED_INPUTS, ".cargo/**", `${RUNNER_PACKAGE}/.cargo/**`,
   `${RUNNER_PACKAGE}/runner/.cargo/**`, "scripts/runner-debug-crate-cache.mjs",
   "scripts/runner-release-crate-cache.mjs"];
 

@@ -1,9 +1,17 @@
 import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { stageRunnerBinary } from "./stage-runner-binary.mjs";
+import { stageBuiltRunnerBinary, stageRunnerBinary } from "./stage-runner-binary.mjs";
 
 export const RELEASE_ARTIFACTS_VARIABLE = "PAPERCLIP_RELEASE_RUNNER_ARTIFACTS_DIR";
+export const RESTORED_CRATE_VARIABLE = "PAPERCLIP_RUNNER_RELEASE_CRATE_RESTORED";
+
+export function restoredReleaseBinary(packageRoot, { env = process.env, exists = existsSync, platform = process.platform } = {}) {
+  if (env[RESTORED_CRATE_VARIABLE] !== "1") return null;
+  const binary = path.join(packageRoot, "runner", "target", "release", platform === "win32" ? "paperclip-runnerd.exe" : "paperclip-runnerd");
+  return exists(binary) ? binary : null;
+}
 
 export function hostRunnerTarget(platform = process.platform, arch = process.arch) {
   return `${platform}-${arch}`;
@@ -36,6 +44,12 @@ export async function main({ env = process.env, packageRoot, log = console.log }
     const staged = await stageReleaseHostBinary({ artifactDirectory, sourceRevision, packageRoot: root, verifyMetadata: await metadataContract() });
     log(`Staged the verified exact-source ${staged.target} release daemon (${staged.sha256}) instead of compiling it.`);
     return { reused: true, ...staged };
+  }
+  const restored = restoredReleaseBinary(root, { env });
+  if (restored) {
+    await stageBuiltRunnerBinary(root);
+    log(`Staged the restored release crate's ${path.relative(root, restored)} (${RESTORED_CRATE_VARIABLE}=1) instead of running cargo.`);
+    return { reused: true, restored: true };
   }
   const { command, args } = pnpmInvocation(env);
   const result = spawnSync(command, [...args, "run", "build:binary"], { cwd: root, env, stdio: "inherit", shell: process.platform === "win32" && command === "pnpm" });
